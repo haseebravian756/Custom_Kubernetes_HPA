@@ -1,23 +1,23 @@
-# Custom Kubernetes HPA — ML Inference Autoscaler
+# Custom Kubernetes HPA — Elastic ML Inference Serving
 
-A custom Horizontal Pod Autoscaler (HPA) for ResNet18 image-classification inference, deployed on Minikube. The system auto-scales inference replicas using **Little's Law** and is compared against the built-in Kubernetes HPA at two CPU thresholds (70% and 90%).
+A custom Horizontal Pod Autoscaler for ResNet18 image classification, compared against the built-in Kubernetes HPA at 70% and 90% CPU targets.
 
-## What this project does
+## Architecture
 
 ```
 Load Tester ──► Dispatcher ──► ML Replica Pod(s)
-                    │
-                    └── /metrics ◄── Prometheus ◄── Autoscaler
-                                                         │
-                                          Kubernetes API (PATCH replicas)
+                    │                   │
+                    └─── /metrics ───────┘
+                               │
+                          Prometheus
+                               │
+                          Autoscaler ──► Kubernetes API
 ```
 
-- **ML Replica** — FastAPI server that runs ResNet18 image classification (CPU-only PyTorch)
-- **Dispatcher** — Smart router that tracks live Pod IPs via the Kubernetes Watch API and applies backpressure (HTTP 503) when all replicas are busy
-- **Autoscaler** — Control loop that queries Prometheus every 15 s and scales replicas using: `desired = ceil(arrival_rate × mean_service_time / 0.7)`
-- **Load Tester** — Async script that drives configurable requests-per-second traffic against the dispatcher
-
----
+- **ML Replica** — FastAPI + ResNet18 (CPU-only). One request at a time per pod.
+- **Dispatcher** — Centralized queue. Tracks live pod IPs via the K8s Watch API and routes requests to free replicas. Drops requests (HTTP 503) when queue is full.
+- **Autoscaler** — Polls Prometheus every 15s and scales using: `desired = ceil(λ × W / target_utilization)` where λ is arrival rate and W is mean inference time.
+- **Load Tester** — Async script that sends a configurable req/s workload to the dispatcher.
 
 ## Prerequisites
 
@@ -175,13 +175,11 @@ uvicorn app:app --host 0.0.0.0 --port 8081 --workers 1
 ### Step 1 — Start the cluster
 
 ```bash
-minikube start --cpus=6 --memory=8192 --disk-size=30g
+minikube start --cpus=6 --memory=8192
 minikube addons enable metrics-server
 ```
 
-`--cpus=6 --memory=8192` reserves 6 CPU cores and 8 GB RAM for Minikube. The experiment needs enough headroom to scale up to ~4 replicas (each pinned to 1 CPU).
-
-### Step 2 — Build images inside Minikube's Docker daemon
+### 2. Build images inside Minikube
 
 Minikube runs its own Docker daemon. Pointing your shell at it lets you build images that Minikube can use directly — no registry needed.
 
@@ -189,8 +187,8 @@ Minikube runs its own Docker daemon. Pointing your shell at it lets you build im
 
 Linux/macOS:
 ```bash
+# Linux/macOS
 eval $(minikube docker-env)
-```
 
 Windows (PowerShell):
 ```powershell
@@ -216,9 +214,16 @@ docker build -t dispatcher:latest  ./dispatcher
 docker build -t autoscaler:latest  ./autoscaler
 ```
 
-> The ML Replica image takes ~5 minutes the first time (downloads the CPU PyTorch wheel, ~700 MB). Subsequent builds are fast due to layer caching.
+### 3. Install Prometheus
 
-### Step 3 — Apply RBAC and config
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm install prometheus prometheus-community/kube-prometheus-stack \
+  -f k8s/prometheus/values.yaml --namespace default
+```
+
+### 4. Deploy
 
 These `kubectl` commands can be run in any terminal (no Docker env setup needed):
 
@@ -228,18 +233,12 @@ kubectl apply -f k8s/autoscaler/role.yaml
 kubectl apply -f k8s/autoscaler/rolebinding.yaml
 kubectl apply -f k8s/autoscaler/configmap.yaml
 kubectl apply -f k8s/dispatcher/configmap.yaml
-```
-
-### Step 4 — Deploy the application
-
-```bash
 kubectl apply -f k8s/ml-replica/
 kubectl apply -f k8s/dispatcher/
 kubectl apply -f k8s/autoscaler/
 ```
 
-### Step 5 — Wait for everything to come up
-
+Wait for all pods to be Running:
 ```bash
 kubectl get pods -w
 ```
@@ -360,7 +359,6 @@ Make sure the dispatcher port-forward from Step 6 is still running in its termin
 ### Run 1 — Custom autoscaler
 
 ```bash
-# Confirm HPA is not running, custom autoscaler is
 kubectl delete hpa ml-replica-hpa --ignore-not-found
 kubectl get pods -l app=autoscaler   # should show Running
 
@@ -372,99 +370,61 @@ Export the Grafana time-series screenshot. Label it **Run 1 — Custom**.
 
 ### Reset between runs
 
-```bash
-kubectl scale deployment ml-replica --replicas=1
-# Wait 2 minutes before next run
+python load_tester/load_tester.py --url $DISPATCHER_URL --workload workload.txt --image load_tester/test_image.jpg
 ```
 
 ### Run 2 — Built-in HPA at 70% CPU
 
 ```bash
 kubectl scale deployment autoscaler --replicas=0
+kubectl scale deployment ml-replica --replicas=2
 kubectl apply -f k8s/hpa/hpa-70.yaml
-kubectl get hpa -w   # wait ~30s for HPA to initialise
+kubectl get hpa --watch   # wait until TARGETS shows a real %, not <unknown>
 
 python load_tester.py --url http://localhost:8080/infer --workload ../workload.txt --image test_image.jpg
 ```
-
-Export screenshot. Label it **Run 2 — HPA 70%**.
-
-Reset (same command as above).
 
 ### Run 3 — Built-in HPA at 90% CPU
 
 ```bash
 kubectl delete hpa ml-replica-hpa
-kubectl scale deployment ml-replica --replicas=1
-# Wait 2 minutes
-
+kubectl scale deployment ml-replica --replicas=2
 kubectl apply -f k8s/hpa/hpa-90.yaml
-kubectl get hpa -w
+kubectl get hpa --watch
 
 python load_tester.py --url http://localhost:8080/infer --workload ../workload.txt --image test_image.jpg
 ```
 
-Export screenshot. Label it **Run 3 — HPA 90%**.
-
-### Restore cluster
+### Restore
 
 ```bash
 kubectl delete hpa ml-replica-hpa --ignore-not-found
 kubectl scale deployment autoscaler --replicas=1
-kubectl scale deployment ml-replica --replicas=1
+kubectl scale deployment ml-replica --replicas=2
 ```
 
----
+## Running tests
+
+```bash
+pip install -r requirements-dev.txt
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pytest
+```
 
 ## Project structure
 
 ```
-Custom_Kubernetes_HPA/
-├── ml_replica/          FastAPI + ResNet18 inference server
-├── dispatcher/          Async router with K8s watch and backpressure
-├── autoscaler/          Little's Law control loop
-├── load_tester/         Async load driver
-├── k8s/
-│   ├── ml-replica/      Deployment + Service
-│   ├── dispatcher/      Deployment + Service + ConfigMap
-│   ├── autoscaler/      Deployment + ConfigMap + RBAC
-│   ├── hpa/             Built-in HPA manifests (70% and 90%)
-│   └── prometheus/      Helm values for kube-prometheus-stack
-├── tests/               Unit tests (pytest)
-├── docs/
-│   ├── concepts.md      All Kubernetes/distributed systems concepts explained
-│   └── superpowers/
-│       ├── specs/       Design specification
-│       └── plans/       Implementation plan with step-by-step instructions
-├── requirements-dev.txt Test dependencies
-└── pytest.ini
+├── ml_replica/       ResNet18 inference server
+├── dispatcher/       Request router and queue
+├── autoscaler/       Custom HPA control loop
+├── load_tester/      Load generation script
+├── k8s/              Kubernetes manifests
+├── tests/            Unit tests
+├── results/          Experiment figures (PNG + PDF)
+└── workload.txt      Traffic profile used in all 3 experiments
 ```
 
----
+## Known limitations
 
-## Useful commands
-
-```bash
-# Watch autoscaler decisions in real time
-kubectl logs -l app=autoscaler -f
-
-# Check what the dispatcher sees (replica count, queue depth)
-kubectl logs -l app=dispatcher -f
-
-# Scale manually for testing
-kubectl scale deployment ml-replica --replicas=3
-
-# Restart a component after rebuilding its image
-kubectl rollout restart deployment/ml-replica
-
-# Tear down everything
-kubectl delete -f k8s/ml-replica/ -f k8s/dispatcher/ -f k8s/autoscaler/
-helm uninstall prometheus
-minikube stop
-```
-
----
-
-## Learn more
-
-`docs/concepts.md` explains every concept used in this project — Kubernetes Pods/Deployments/Services, the Watch API, asyncio, Little's Law, Prometheus metrics, RBAC, and more — with notes on where simpler choices were made for this project vs. what production systems do.
+- The built-in HPA at 70%/90% CPU did not scale during the experiment. The dispatcher queue limits replica CPU to ~76%, which falls within Kubernetes HPA's built-in ±10% tolerance window (threshold = 77%). This is a fundamental limitation of CPU-based autoscaling when backpressure masks true demand — which is exactly what the custom autoscaler avoids by using arrival rate metrics directly.
+- First inference after pod startup takes ~800ms (model JIT warmup). Subsequent requests settle to ~75-100ms.
